@@ -149,4 +149,42 @@ describe('lookup parity with CLNRest', () => {
         backend.disconnect();
         await expect(backend.isConnected()).resolves.toBe(false);
     });
+
+    it('decode route calls the CLN decode RPC with string param', async () => {
+        const backend = makeBackend(async (method: string, params: any) => {
+            expect(method).toBe('decode');
+            expect(params.string).toBe('lnbcrt10n1p...');
+            return { type: 'bolt11 invoice', amount_msat: 1000 };
+        });
+        backend.clearCachedCalls();
+        const result = await backend.restReq(
+            {},
+            '/v1/decode',
+            'POST',
+            { string: 'lnbcrt10n1p...' }
+        );
+        expect(result.amount_msat).toBe(1000);
+    });
+
+    it('decode route falls back to decodepay on older CLN nodes', async () => {
+        const seen: string[] = [];
+        const backend = makeBackend(async (method: string, params: any) => {
+            seen.push(method);
+            if (method === 'decode') {
+                throw new Error("Unknown command 'decode'");
+            }
+            expect(method).toBe('decodepay');
+            expect(params.bolt11).toBe('lnbcrt10n1p...');
+            return { amount_msat: 1000 };
+        });
+        backend.clearCachedCalls();
+        const result = await backend.restReq(
+            {},
+            '/v1/decode',
+            'POST',
+            { string: 'lnbcrt10n1p...' }
+        );
+        expect(result.amount_msat).toBe(1000);
+        expect(seen).toEqual(['decode', 'decodepay']);
+    });
 });
