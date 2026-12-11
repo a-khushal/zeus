@@ -5,6 +5,7 @@ import EncryptedStorage from 'react-native-encrypted-storage';
 import isEqual from 'lodash/isEqual';
 
 import BackendUtils from '../utils/BackendUtils';
+import { generateLnsocketPrivateKey } from '../utils/LnsocketKeyUtils';
 import { getSupportedBiometryType } from '../utils/BiometricUtils';
 import { localeString } from '../utils/LocaleUtils';
 import MigrationsUtils from '../utils/MigrationUtils';
@@ -35,6 +36,7 @@ export interface Node {
     url?: string;
     macaroonHex?: string;
     rune?: string;
+    lnsocketPrivateKey?: string;
     accessKey?: string;
     implementation?: string;
     certVerification?: boolean;
@@ -1617,6 +1619,7 @@ export default class SettingsStore {
     @observable url: string;
     @observable macaroonHex: string;
     @observable rune: string;
+    @observable lnsocketPrivateKey: string;
     @observable accessKey: string;
     @observable implementation: Implementations;
     @observable certVerification: boolean | undefined;
@@ -1849,6 +1852,7 @@ export default class SettingsStore {
             this.lndhubUrl = node.lndhubUrl;
             this.macaroonHex = node.macaroonHex;
             this.rune = node.rune;
+            this.lnsocketPrivateKey = node.lnsocketPrivateKey;
             this.accessKey = node.accessKey;
             this.dismissCustodialWarning = node.dismissCustodialWarning;
             this.implementation = node.implementation || 'lnd';
@@ -1954,6 +1958,29 @@ export default class SettingsStore {
         this.loading = false;
         return settings;
     }
+
+    // Returns the persisted lnmessage identity key for the selected
+    // LNSocket node, generating and storing one on first use. The key
+    // lives in the node's encrypted settings record next to `rune`, so
+    // commando rune restrictions bound to this peer pubkey keep working
+    // across restarts. Never hardcode a key in source.
+    public getOrCreateLnsocketPrivateKey = async (): Promise<string> => {
+        if (this.lnsocketPrivateKey) {
+            return this.lnsocketPrivateKey;
+        }
+        const privateKey = generateLnsocketPrivateKey();
+        const nodes = [...(this.settings.nodes || [])];
+        const index = this.settings.selectedNode || 0;
+        if (nodes[index]) {
+            nodes[index] = {
+                ...nodes[index],
+                lnsocketPrivateKey: privateKey
+            };
+            await this.updateSettings({ nodes });
+        }
+        this.lnsocketPrivateKey = privateKey;
+        return privateKey;
+    };
 
     public updateSettings = async (newSetting: any) => {
         this.settingsUpdateInProgress = true;
