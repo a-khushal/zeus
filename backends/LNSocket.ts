@@ -10,11 +10,28 @@ import VersionUtils from '../utils/VersionUtils';
 
 import TransactionRequest from './../models/TransactionRequest';
 import OpenChannelRequest from './../models/OpenChannelRequest';
+import Invoice from '../models/Invoice';
 import { settingsStore, nodeInfoStore } from '../stores/Stores';
+import { localeString } from '../utils/LocaleUtils';
+import {
+    generateLnsocketPrivateKey,
+    isValidSecp256k1PrivateKey
+} from '../utils/LnsocketKeyUtils';
+
+export { generateLnsocketPrivateKey, isValidSecp256k1PrivateKey };
+
+// Mirrors the invoice-not-found tagging newer ZEUS code centralizes in
+// PaymentLookupUtils: the error carries code INVOICE_NOT_FOUND so callers
+// can tell "the node has no such invoice" from transport failures.
+const invoiceNotFoundError = (message: string) =>
+    Object.assign(new Error(message), { code: 'INVOICE_NOT_FOUND' });
 
 const calls = new Map<string, Promise<any>>();
 
-const parseHostPort = (hostInput: string, defaultPort: number = 9735) => {
+export const parseHostPort = (
+    hostInput: string,
+    defaultPort: number = 9735
+) => {
     if (!hostInput) {
         return {
             host: '',
@@ -106,9 +123,19 @@ const toNumber = (value: any): number => {
 
 const msatToSat = (value: any): number => toNumber(value) / 1000;
 
+const uniqueInvoiceLabel = (): string => {
+    const bytes = new Uint8Array(4);
+    globalThis.crypto.getRandomValues(bytes);
+    const suffix = Array.from(bytes)
+        .map((b) => b.toString(16).padStart(2, '0'))
+        .join('');
+    return `zeus.${Date.now()}.${suffix}`;
+};
+
 export default class LnSocket {
     private defaultTimeout: number = 30000;
     ln: any;
+    private connected: boolean = false;
 
     getHeaders = (rune: string): any => {
         return {
@@ -162,8 +189,7 @@ export default class LnSocket {
             const methodRoute = pathPart
                 .replace(/^\/v1\//, '')
                 .replace(/^\//, '');
-            const rpcMethod =
-                methodRoute === 'decode' ? 'decodepay' : methodRoute;
+            const rpcMethod = methodRoute;
 
             const queryParams = queryPart
                 .split('&')
@@ -180,6 +206,23 @@ export default class LnSocket {
                 ...(data || {}),
                 ...queryParams
             };
+
+            // CLN >= 25.02 removed `decodepay` in favour of `decode`
+            // (verified on CLN v26.06.10 regtest: decodepay returns
+            // "Unknown command"). CLNRest posts /v1/decode {string}, which
+            // maps to the `decode` RPC. Fall back to decodepay {bolt11}
+            // only for older nodes that do not know `decode`.
+            if (rpcMethod === 'decode') {
+                try {
+                    return await this.rpc('decode', params);
+                } catch (e: any) {
+                    const msg = String(e?.message || e);
+                    if (!/unknown command/i.test(msg)) throw e;
+                    return this.rpc('decodepay', {
+                        bolt11: params.string || params.bolt11
+                    });
+                }
+            }
 
             return this.rpc(rpcMethod, params);
         })();
@@ -268,13 +311,14 @@ export default class LnSocket {
             tcpSocket = createReactNativeTcpSocket(TcpSocket);
         }
 
+        const privateKey = await settingsStore.getOrCreateLnsocketPrivateKey();
+
         this.ln = new Lnmessage({
             remoteNodePublicKey: pubkey,
             ip: parsedHost,
             port,
             tcpSocket,
-            privateKey:
-                '31e9739c0d6a2eba36168dd364841cc01d3f4fde221d256e6a781a4dd46715ea',
+            privateKey,
             logger: {
                 info: console.log,
                 warn: console.warn,
@@ -285,9 +329,28 @@ export default class LnSocket {
         return this.ln;
     };
 
-    connect = async () => await this.ln.connect();
+    connect = async () => {
+        const result = await this.ln.connect();
+        this.connected = true;
+        return result;
+    };
 
-    disconnect = () => this.ln.disconnect();
+    disconnect = () => {
+        this.connected = false;
+        return this.ln?.disconnect();
+    };
+
+    isConnected = async (): Promise<boolean> => {
+        if (!this.ln) return false;
+        try {
+            if (typeof this.ln.isConnected === 'function') {
+                return !!(await this.ln.isConnected());
+            }
+        } catch (e) {
+            return false;
+        }
+        return this.connected;
+    };
 
     rpc = async (method: string, params = {}) => {
         const { rune } = settingsStore;
@@ -598,10 +661,80 @@ export default class LnSocket {
     createInvoice = (data: any) =>
         this.rpc('invoice', {
             description: data.memo,
-            label: `zeus.${Date.now()}`,
+            label: uniqueInvoiceLabel(),
             amount_msat: data.value != 0 ? Number(data.value) * 1000 : 'any',
             expiry: Number(data.expiry_seconds || data.expiry),
             exposeprivatechannels: true
+        });
+
+    lookupInvoice = (data: any) =>
+        this.rpc('listinvoices', {
+            payment_hash: data.r_hash
+        }).then((response: any) => {
+            const invoice = response?.invoices?.[0];
+            if (!invoice) {
+                throw invoiceNotFoundError(
+                    localeString(
+                        'stores.NostrWalletConnectStore.error.invoiceNotFound'
+                    )
+                );
+            }
+            return invoice;
+        });
+
+    // Poll lookupInvoice for the watched payment hash instead of scanning
+    // the invoice list (same semantics as CLNRest.watchInvoicePaid).
+    watchInvoicePaid = (
+        { rHash }: { rHash: string },
+        onPaid: (payload: {
+            amountSat: number;
+            tx?: string;
+            preimage?: string;
+        }) => void
+    ): (() => void) => {
+        const interval = setInterval(() => {
+            this.lookupInvoice({ r_hash: rHash })
+                .then((result: any) => {
+                    const invoice = new Invoice(result);
+                    const amountPaid = invoice.getAmount;
+                    if (invoice.isPaid && Number(amountPaid) !== 0) {
+                        clearInterval(interval);
+                        onPaid({
+                            amountSat: Number(amountPaid),
+                            tx: invoice.getPaymentRequest
+                        });
+                    }
+                })
+                .catch(() => {});
+        }, 2000);
+        return () => clearInterval(interval);
+    };
+
+    lookupPayment = (data: { payment_hash: string; amount?: number }) =>
+        this.rpc('listpays', {
+            payment_hash: data.payment_hash
+        }).then((response: any) => {
+            const pays = response?.pays || [];
+            if (pays.length === 0) return null;
+            const pay =
+                pays.find((p: any) => p.status === 'complete') ||
+                pays.find((p: any) => p.status === 'pending') ||
+                pays[pays.length - 1];
+            return {
+                payment_hash: pay.payment_hash,
+                status:
+                    pay.status === 'complete'
+                        ? 'SUCCEEDED'
+                        : pay.status === 'failed'
+                        ? 'FAILED'
+                        : 'IN_FLIGHT',
+                destination: pay.destination,
+                creation_date: pay.created_at?.toString(),
+                created_at: pay.created_at?.toString(),
+                bolt11: pay.bolt11,
+                bolt12: pay.bolt12,
+                satoshi: msatToSat(pay.amount_msat)
+            };
         });
     getPayments = async () => {
         const sqlQuery =
@@ -693,10 +826,15 @@ export default class LnSocket {
             port
         });
     };
-    decodePaymentRequest = (urlParams?: Array<string>) =>
-        this.postRequest('/v1/decode', {
-            string: urlParams && urlParams[0]
+    decodePaymentRequest = (urlParams?: Array<string>) => {
+        const bolt11 = urlParams?.[0];
+        if (!bolt11) {
+            return Promise.reject(new Error('No payment request provided'));
+        }
+        return this.postRequest('/v1/decode', {
+            string: bolt11
         });
+    };
     payLightningInvoice = (data: any) =>
         this.postRequest(
             '/v1/pay',
@@ -1088,4 +1226,20 @@ export default class LnSocket {
     supportsCashuWallet = () => false;
     supportsSettingInvoiceExpiration = () => true;
     supportsNostrWalletConnectService = () => true;
+    supportsMessageVerification = () => true;
+    requiresVerifyPubkey = () => false;
+    supportsUnconfirmedTransactionOrigin = () => false;
+    supportsPaymentLookup = () => true;
+    supportsCircularRebalancing = () => true;
+    supportsForceClose = () => false;
+    supportsOnchainSendFeeRate = () => true;
+    supportsChannelOpenFeeRate = () => true;
+    supportsChannelOpenMinConfs = () => true;
+    supportsDescriptionHashInvoices = () => true;
+    supportsDescriptionHashOnlyInvoices = () => false;
+    supportsChannelMemo = () => false;
+    supportsOffersDirectPay = () => false;
+    supportsListingOffers = () => true;
+    supportsBolt12Address = () => true;
+    supportsCustomFeeLimit = () => true;
 }
