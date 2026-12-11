@@ -189,8 +189,7 @@ export default class LnSocket {
             const methodRoute = pathPart
                 .replace(/^\/v1\//, '')
                 .replace(/^\//, '');
-            const rpcMethod =
-                methodRoute === 'decode' ? 'decodepay' : methodRoute;
+            const rpcMethod = methodRoute;
 
             const queryParams = queryPart
                 .split('&')
@@ -207,6 +206,23 @@ export default class LnSocket {
                 ...(data || {}),
                 ...queryParams
             };
+
+            // CLN >= 25.02 removed `decodepay` in favour of `decode`
+            // (verified on CLN v26.06.10 regtest: decodepay returns
+            // "Unknown command"). CLNRest posts /v1/decode {string}, which
+            // maps to the `decode` RPC. Fall back to decodepay {bolt11}
+            // only for older nodes that do not know `decode`.
+            if (rpcMethod === 'decode') {
+                try {
+                    return await this.rpc('decode', params);
+                } catch (e: any) {
+                    const msg = String(e?.message || e);
+                    if (!/unknown command/i.test(msg)) throw e;
+                    return this.rpc('decodepay', {
+                        bolt11: params.string || params.bolt11
+                    });
+                }
+            }
 
             return this.rpc(rpcMethod, params);
         })();
